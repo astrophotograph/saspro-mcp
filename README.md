@@ -19,6 +19,7 @@ setting gives the same pixels here as in the app.
 | `list_recipes` / `run_recipe` | Tested step sequences (`osc_broadband`, `osc_quick`, `mono_stretch`) |
 | `stack_plan` | What stacking a set of raw frames would make, without stacking |
 | `start_stack` / `get_job` / `cancel_job` / `list_jobs` | Stack raw frames as a background job (`quick`: Quick Stack; `full`: the Stacking Suite pipeline, which needs SASpro's torch runtime, CPU or GPU) |
+| `start_cosmic_clarity` | Cosmic Clarity (AI4) sharpen, denoise or both, as a background job with percent done; needs SASpro's torch runtime and its AI4 models |
 | `plate_solve` | Solve an image, write a copy with WCS |
 | `image_info` | Size, per-channel statistics, linear or not, FITS keywords, solved or not |
 | `preview` | A small JPEG to look at (display-stretched when the image is linear) |
@@ -59,6 +60,16 @@ The order was worked out on a real one-shot-colour galaxy stack:
 - Gradient removal (`abe`) blew up on a frame filled by a bright nebula (Seestar M42):
   `run_recipe(..., gradient_removal=false)` swaps it for `pedestal`. Results carry
   `warnings` when the output looks wrong (samples outside 0..1, a black or white channel).
+
+## Cosmic Clarity
+
+Measured on a 6-megapixel colour stack, CPU only (32 threads): sharpen about 100 s,
+denoise about 370 s, both about 530 s. Sharpen the linear image after colour calibration.
+Denoise after the stretch: denoising first halved the linear sky noise, but after
+`stat_stretch` the result was only 5% quieter than no denoise at all, while denoising
+the stretched image halved the final noise. The models (2.8 GB) come from SASpro's own
+downloader (Preferences, AI Models, in the app). Cosmic Clarity 5 (`--ai-version AI5`)
+needs a licence key and is not wrapped.
 
 ## Development
 

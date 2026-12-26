@@ -89,6 +89,19 @@ def main() -> int:
             result = {"ok": True, "groups": [{"ok": True, "output": out, "used": 3}], "argv": a}
         print(json.dumps(result))
         return 0
+    if a[:1] == ["cc"]:
+        import time
+
+        print("PROGRESS: 10%\rPROGRESS: 100%", flush=True)
+        if "slow" in opt(a, "-i"):
+            time.sleep(60)
+        if "bad" in opt(a, "-i"):
+            print("ERROR: model file missing", file=sys.stderr)
+            return 2
+        with open(opt(a, "-o"), "w") as f:
+            f.write(" ".join(a))
+        print("Saved FITS image to: " + opt(a, "-o"))
+        return 0
     if a[:1] == ["solve"]:
         if "bad" in opt(a, "-i"):
             print("ERROR: no solution", file=sys.stderr)

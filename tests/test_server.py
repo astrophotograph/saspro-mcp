@@ -258,3 +258,68 @@ async def test_stack_paths_are_checked(work: Path, tmp_path: Path) -> None:
         await server.start_stack([str(lights)], str(lights))
     with pytest.raises(ValueError):
         await server.start_stack([], str(work / "stacks"))
+
+
+async def test_cosmic_clarity_job_writes_output_only_on_success(work: Path) -> None:
+    out = work / "dn.fits"
+    job = await server.start_cosmic_clarity(
+        "denoise", str(work / "in.fits"), str(out), denoise_luma=0.6, denoise_lite=True, gpu=False
+    )
+    done = await server.get_job(job.id, wait_seconds=20)
+    assert done.state == "succeeded" and done.outputs == [str(out)] and done.progress == 100
+    argv = out.read_text().split()
+    assert argv[:2] == ["cc", "denoise"] and "--denoise-lite" in argv and "--no-gpu" in argv
+    assert argv[argv.index("--denoise-luma") + 1] == "0.6"
+    assert "Saved FITS image" in done.log_tail and "PROGRESS" not in done.log_tail
+    assert [p.name for p in work.iterdir() if p.name.startswith(".")] == []
+
+    (work / "bad.fits").write_text("x")
+    out.write_text("keep me")
+    job = await server.start_cosmic_clarity(
+        "both", str(work / "bad.fits"), str(out), overwrite=True
+    )
+    failed = await server.get_job(job.id, wait_seconds=20)
+    assert failed.state == "failed" and failed.error == "ERROR: model file missing"
+    assert failed.outputs == [] and out.read_text() == "keep me"
+
+
+async def test_cosmic_clarity_checks_options_and_paths(work: Path) -> None:
+    src = str(work / "in.fits")
+    with pytest.raises(ValueError):
+        await server.start_cosmic_clarity("sharpen", src, str(work / "o.fits"), denoise_luma=0.5)
+    with pytest.raises(ValueError):
+        await server.start_cosmic_clarity("denoise", src, str(work / "o.fits"), stellar_amount=0.5)
+    with pytest.raises(paths.PathRefused):
+        await server.start_cosmic_clarity("denoise", src, src)
+    (work / "there.fits").write_text("x")
+    with pytest.raises(paths.PathRefused):
+        await server.start_cosmic_clarity("denoise", src, str(work / "there.fits"))
+
+
+async def test_cancelled_cosmic_clarity_leaves_no_scratch_file(work: Path) -> None:
+    (work / "slow.fits").write_text("x")
+    job = await server.start_cosmic_clarity(
+        "sharpen", str(work / "slow.fits"), str(work / "o.fits")
+    )
+    running = await server.get_job(job.id, wait_seconds=1)
+    assert running.state == "running" and running.progress == 100
+    done = await server.cancel_job(job.id)
+    assert done.state == "cancelled" and not (work / "o.fits").exists()
+    assert [p.name for p in work.iterdir() if p.name.startswith(".")] == []
+
+
+async def test_refusals_reach_the_client_with_their_message(work: Path) -> None:
+    """Through the MCP layer, as a client calls it: the reason must not be hidden."""
+    from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+
+    for name, args, expect in (
+        ("image_info", {"path": "/etc/hostname"}, "outside"),
+        ("get_job", {"job_id": "nope", "wait_seconds": 0}, "no such job"),
+        ("start_stack", {"inputs": [], "output_dir": str(work / "s")}, "at least one frame"),
+    ):
+        with pytest.raises(ToolError) as caught:
+            await server.mcp.call_tool(name, args)
+        assert not isinstance(caught.value, UnexpectedToolError)
+        assert expect in str(caught.value)
+    tools = {t.name: t for t in await server.mcp.list_tools()}
+    assert len(tools) == 16 and "path" in tools["image_info"].input_schema["properties"]

@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import signal
 import tempfile
 import time
@@ -21,6 +22,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from . import imaging
 from .config import Settings
 
 LOG_TAIL_CHARS = 3000
@@ -39,6 +41,13 @@ class Job(BaseModel):
         default=None, description="SASpro's own JSON result, when it printed one."
     )
     error: str | None = None
+    progress: int | None = Field(
+        default=None, description="Percent done, for jobs that report it (Cosmic Clarity)."
+    )
+    warnings: list[str] = Field(
+        default_factory=list,
+        description="Signs that a written image is wrong (NaN, out-of-range, a flat channel).",
+    )
     log_tail: str = Field(default="", description="The end of the progress log so far.")
 
 
@@ -51,6 +60,9 @@ class _Running:
     started: float
     ended: float | None = None
     cancelled: bool = False
+    # (scratch, final): the run writes scratch; it becomes final only if the run succeeds.
+    move: tuple[Path, Path] | None = None
+    warnings: list[str] = field(default_factory=list)
     done: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -59,7 +71,7 @@ class JobManager:
         self._settings = settings
         self._jobs: dict[str, _Running] = {}
 
-    async def start(self, kind: str, args: list[str]) -> Job:
+    async def start(self, kind: str, args: list[str], move: tuple[Path, Path] | None = None) -> Job:
         folder = Path(tempfile.mkdtemp(prefix="saspro-mcp-job-"))
         env = dict(os.environ)
         env.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -77,7 +89,7 @@ class JobManager:
             except FileNotFoundError as e:
                 raise RuntimeError(f"SASpro executable not found: {self._settings.bin}") from e
         job = _Running(id=uuid.uuid4().hex[:10], kind=kind, proc=proc, folder=folder,
-                       started=time.monotonic())  # fmt: skip
+                       started=time.monotonic(), move=move)  # fmt: skip
         self._jobs[job.id] = job
         asyncio.get_running_loop().create_task(self._watch(job))
         return self._view(job)
@@ -89,6 +101,14 @@ class JobManager:
             job.cancelled = True
             _signal_group(job.proc, signal.SIGKILL)
             await job.proc.wait()
+        if job.move:
+            scratch, final = job.move
+            if job.proc.returncode == 0 and not job.cancelled and scratch.is_file():
+                scratch.replace(final)
+                with contextlib.suppress(Exception):
+                    job.warnings = await asyncio.to_thread(imaging.sanity_warnings, final)
+            else:
+                scratch.unlink(missing_ok=True)
         job.ended = time.monotonic()
         job.done.set()
 
@@ -123,11 +143,18 @@ class JobManager:
 
     def _view(self, job: _Running) -> Job:
         log = _read(job.folder / "stderr")
+        out = _read(job.folder / "stdout")
+        progress = None
+        if job.move:  # Cosmic Clarity: no JSON; progress lines on stdout, \r-separated
+            marks = re.findall(r"PROGRESS:\s*(\d+)%", out)
+            progress = int(marks[-1]) if marks else None
+            plain = [ln for ln in re.split(r"[\r\n]+", out) if ln and "PROGRESS:" not in ln]
+            log = "\n".join([*plain, log]).strip()
         seconds = round((job.ended or time.monotonic()) - job.started, 1)
         if not job.done.is_set():
             return Job(id=job.id, kind=job.kind, state="running", seconds=seconds,
-                       log_tail=log[-LOG_TAIL_CHARS:])  # fmt: skip
-        result = _json_object(_read(job.folder / "stdout"))
+                       progress=progress, log_tail=log[-LOG_TAIL_CHARS:])  # fmt: skip
+        result = None if job.move else _json_object(out)
         code = job.proc.returncode
         ok = code == 0 and bool((result or {}).get("ok", True))
         state: State = "cancelled" if job.cancelled else ("succeeded" if ok else "failed")
@@ -139,9 +166,15 @@ class JobManager:
             reported = (result or {}).get("errors")
             if isinstance(reported, list) and reported:
                 error = "; ".join(str(e) for e in reported)[:1000]  # SASpro's own account
+        outputs = _outputs(result)
+        if job.move and state == "succeeded":
+            if job.move[1].is_file():
+                outputs = [str(job.move[1])]
+            else:
+                state, error = "failed", "SASpro exited cleanly but wrote no output file"
         return Job(id=job.id, kind=job.kind, state=state, seconds=seconds,
-                   outputs=_outputs(result), result=result, error=error,
-                   log_tail=log[-LOG_TAIL_CHARS:])  # fmt: skip
+                   outputs=outputs, result=result, error=error, progress=progress,
+                   warnings=job.warnings, log_tail=log[-LOG_TAIL_CHARS:])  # fmt: skip
 
 
 def _signal_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:

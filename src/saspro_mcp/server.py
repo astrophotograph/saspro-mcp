@@ -7,12 +7,17 @@ subprocess (SASPRO_MCP_BIN); this server holds no image-processing code of its o
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
+import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Image
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from . import imaging, paths, recipes
@@ -36,9 +41,44 @@ mcp = MCPServer(
         "and stretch colour images with linked=true or the calibration is undone. "
         "Outputs never replace the input. A result with warnings is probably wrong: "
         "look at a preview. Stacking raw frames is a background job: stack_plan shows "
-        "what would be stacked, start_stack starts it, get_job waits for it."
+        "what would be stacked, start_stack starts it, get_job waits for it. "
+        "start_cosmic_clarity (AI sharpen / denoise) is a background job too: sharpen "
+        "the linear image after colour calibration, and denoise after the stretch (a "
+        "stretch brings back most of the noise a linear denoise removed)."
     ),
 )
+
+
+def tool[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
+    """Register fn as an MCP tool. The SDK shows a client the message of a ToolError only
+    and hides every other exception as a crash, so the failures these tools raise on
+    purpose (a refused path, a bad option, SASpro's own error) are passed on as ToolError.
+    The function itself is returned unchanged, raising what it raises."""
+
+    def as_tool_error(e: Exception) -> ToolError:
+        return ToolError(str(e) or type(e).__name__)
+
+    if inspect.iscoroutinefunction(fn):
+
+        @functools.wraps(fn)
+        async def wrapped(*args: P.args, **kwargs: P.kwargs) -> Any:
+            try:
+                return await fn(*args, **kwargs)
+            except (ValueError, RuntimeError, OSError) as e:
+                raise as_tool_error(e) from e
+
+    else:
+
+        @functools.wraps(fn)
+        def wrapped(*args: P.args, **kwargs: P.kwargs) -> Any:
+            try:
+                return fn(*args, **kwargs)
+            except (ValueError, RuntimeError, OSError) as e:
+                raise as_tool_error(e) from e
+
+    mcp.tool()(wrapped)
+    return fn
+
 
 InputPath = Annotated[str, Field(description="Absolute path of the image to read.")]
 OutputPath = Annotated[
@@ -97,7 +137,7 @@ async def _pipeline(
     return _run_result(await run(settings, args), str(src), steps)
 
 
-@mcp.tool()
+@tool
 async def list_tools() -> list[ToolInfo]:
     """The processing tools SASpro can run headlessly, with a one-line summary of each."""
     done = await run(settings, ["process", "list"])
@@ -106,7 +146,7 @@ async def list_tools() -> list[ToolInfo]:
     return parse_tool_list(done.stdout)
 
 
-@mcp.tool()
+@tool
 async def tool_help(
     tool: Annotated[str, Field(description="Tool id or alias from list_tools.")],
 ) -> str:
@@ -120,7 +160,7 @@ async def tool_help(
     return done.stdout
 
 
-@mcp.tool()
+@tool
 async def spcc_curves() -> str:
     """The white references, colour cameras, sensors and filters SPCC and SSSC know on this
     machine: the exact names their osc_camera, sensor and *_filter preset keys take."""
@@ -130,7 +170,7 @@ async def spcc_curves() -> str:
     return done.stdout
 
 
-@mcp.tool()
+@tool
 async def run_tool(
     tool: Annotated[str, Field(description="Tool id or alias from list_tools.")],
     input: InputPath,
@@ -146,7 +186,7 @@ async def run_tool(
     return await _pipeline(input, output, [step], overwrite, bit_depth)
 
 
-@mcp.tool()
+@tool
 async def run_pipeline(
     input: InputPath,
     output: OutputPath,
@@ -159,14 +199,14 @@ async def run_pipeline(
     return await _pipeline(input, output, steps, overwrite, bit_depth)
 
 
-@mcp.tool()
+@tool
 def list_recipes() -> list[Recipe]:
     """Tested step sequences for common cases, with the reasons for their order. Use one as
     it is with run_recipe, or copy its steps into run_pipeline and change them."""
     return recipes.all_recipes()
 
 
-@mcp.tool()
+@tool
 async def run_recipe(
     recipe: Annotated[
         Literal["osc_broadband", "osc_quick", "mono_stretch"],
@@ -200,7 +240,7 @@ async def run_recipe(
     return await _pipeline(input, output, chosen.steps, overwrite, bit_depth)
 
 
-@mcp.tool()
+@tool
 async def plate_solve(
     input: InputPath,
     output: OutputPath,
@@ -232,14 +272,14 @@ async def plate_solve(
     )
 
 
-@mcp.tool()
+@tool
 def image_info(path: InputPath) -> ImageInfo:
     """What an image file is: size, channels, per-channel statistics, whether it looks
     linear (unstretched), and for FITS the acquisition keywords and whether it is solved."""
     return imaging.info(paths.resolve_input(path, settings.roots))
 
 
-@mcp.tool()
+@tool
 def preview(
     path: InputPath,
     max_size: Annotated[int, Field(ge=128, le=2048, description="Long side, in pixels.")] = 1024,
@@ -294,7 +334,7 @@ def _stack_args(
     return args, used
 
 
-@mcp.tool()
+@tool
 async def stack_plan(
     inputs: Frames,
     mode: StackMode = "quick",
@@ -312,7 +352,7 @@ async def stack_plan(
     return data
 
 
-@mcp.tool()
+@tool
 async def start_stack(
     inputs: Frames,
     output_dir: Annotated[
@@ -356,7 +396,74 @@ async def start_stack(
     return await jobs.start("quickstack" if mode == "quick" else "stack", args)
 
 
-@mcp.tool()
+@tool
+async def start_cosmic_clarity(
+    operation: Annotated[
+        Literal["denoise", "sharpen", "both"],
+        Field(description="denoise, sharpen, or both (sharpen first, then denoise)."),
+    ],
+    input: InputPath,
+    output: OutputPath,
+    denoise_luma: Annotated[
+        float | None, Field(ge=0, le=1, description="Luminance denoise strength.")
+    ] = None,
+    denoise_color: Annotated[
+        float | None, Field(ge=0, le=1, description="Colour denoise strength.")
+    ] = None,
+    denoise_lite: Annotated[
+        bool, Field(description="Use the smaller, faster denoise model.")
+    ] = False,
+    stellar_amount: Annotated[
+        float | None, Field(ge=0, le=1, description="Star sharpening strength.")
+    ] = None,
+    nonstellar_amount: Annotated[
+        float | None, Field(ge=0, le=1, description="Non-stellar sharpening strength.")
+    ] = None,
+    sharpening_mode: Annotated[
+        Literal["Both", "Stellar Only", "Non-Stellar Only"] | None,
+        Field(description="What to sharpen. Default: both."),
+    ] = None,
+    gpu: Annotated[
+        bool | None, Field(description="Use the GPU. Default: yes when SASpro finds one.")
+    ] = None,
+    overwrite: Overwrite = False,
+) -> Job:
+    """Start Cosmic Clarity (AI4) on one image in the background and return the job at once.
+    Poll it with get_job, which reports percent done. Linear and stretched images both work
+    (linear data is stretched for the model and unstretched after). On a CPU a 6-megapixel
+    colour image takes about 6 minutes to denoise and 2 to sharpen; a GPU is much faster.
+    Options left out use SASpro's defaults. The output appears only if the run succeeds.
+    Order that tested best: sharpen while linear, stretch, then denoise the stretched image.
+    Denoising before the stretch halved the linear noise but the stretch brought it back."""
+    denoise_set = denoise_luma is not None or denoise_color is not None or denoise_lite
+    sharpen_set = (
+        stellar_amount is not None or nonstellar_amount is not None or sharpening_mode is not None
+    )
+    if operation == "sharpen" and denoise_set:
+        raise ValueError("denoise options need operation 'denoise' or 'both'")
+    if operation == "denoise" and sharpen_set:
+        raise ValueError("sharpen options need operation 'sharpen' or 'both'")
+    src = paths.resolve_input(input, settings.roots)
+    dst = paths.resolve_output(output, settings.roots, src, overwrite)
+    scratch = dst.with_name(f".{dst.stem}.cc-{uuid.uuid4().hex[:8]}{dst.suffix}")
+    args = ["cc", operation, "-i", str(src), "-o", str(scratch)]
+    for flag, value in (
+        ("--denoise-luma", denoise_luma),
+        ("--denoise-color", denoise_color),
+        ("--stellar-amount", stellar_amount),
+        ("--nonstellar-amount", nonstellar_amount),
+        ("--sharpening-mode", sharpening_mode),
+    ):
+        if value is not None:
+            args += [flag, str(value)]
+    if denoise_lite:
+        args.append("--denoise-lite")
+    if gpu is not None:
+        args.append("--gpu" if gpu else "--no-gpu")
+    return await jobs.start(f"cc_{operation}", args, move=(scratch, dst))
+
+
+@tool
 async def get_job(
     job_id: str,
     wait_seconds: Annotated[
@@ -369,14 +476,14 @@ async def get_job(
     return await jobs.get(job_id, wait_seconds)
 
 
-@mcp.tool()
+@tool
 async def cancel_job(job_id: str) -> Job:
     """Stop a running job. SASpro is asked to stop after the frame in hand, then killed if
     it has not. Files it already wrote stay."""
     return await jobs.cancel(job_id)
 
 
-@mcp.tool()
+@tool
 def list_jobs() -> list[Job]:
     """Every job since this server started, running or finished."""
     return jobs.list()
