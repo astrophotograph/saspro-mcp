@@ -37,6 +37,11 @@ class RunResult(BaseModel):
     log_tail: str | None = Field(
         default=None, description="The end of SASpro's log; filled in on failure."
     )
+    warnings: list[str] = Field(
+        default_factory=list,
+        description="Signs the output is wrong although the run succeeded (values outside "
+        "0..1, a channel that is all black or all white). Look at a preview before using it.",
+    )
 
 
 class SolveResult(BaseModel):

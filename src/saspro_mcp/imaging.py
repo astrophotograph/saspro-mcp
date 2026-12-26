@@ -111,3 +111,47 @@ def _display_stretch(arr: np.ndarray, target: float = 0.2) -> np.ndarray:
 
 def _plain(value: Any) -> Any:
     return value if isinstance(value, (str, int, float, bool)) else str(value)
+
+
+def sanity_warnings(path: Path) -> list[str]:
+    """What looks wrong in a finished image. Reads the raw samples, before any clipping."""
+    try:
+        raw = _raw(path)
+    except Exception as e:  # an output we cannot read back is itself worth saying
+        return [f"could not read the output back to check it: {e}"]
+    out: list[str] = []
+    if not np.isfinite(raw).all():
+        out.append("the output has NaN or infinite samples")
+    lo, hi = float(np.nanmin(raw)), float(np.nanmax(raw))
+    if np.issubdtype(raw.dtype, np.floating) and (lo < -0.01 or hi > 1.01):
+        out.append(f"samples are outside 0..1 (min {lo:.4g}, max {hi:.4g}): a step went wrong")
+    planes = [raw] if raw.ndim == 2 else [raw[..., c] for c in range(raw.shape[-1])]
+    top = float(np.iinfo(raw.dtype).max) if np.issubdtype(raw.dtype, np.integer) else 1.0
+    names = "RGB" if len(planes) == 3 else [str(i) for i in range(len(planes))]
+    for name, plane in zip(names, planes, strict=False):
+        med = float(np.nanmedian(plane)) / top
+        if med <= 0.0:
+            out.append(f"channel {name} is black over half the image (median 0)")
+        elif med >= 0.98:
+            out.append(f"channel {name} is white over half the image (median {med:.3f})")
+    return out
+
+
+def _raw(path: Path) -> np.ndarray:
+    """The samples as stored, channels last, with no rescaling."""
+    ext = path.suffix.lower()
+    if ext in FITS_EXTS:
+        from astropy.io import fits
+
+        with fits.open(path, memmap=False) as hdul:
+            data = np.asarray(next(h for h in hdul if h.data is not None).data)
+        if data.ndim == 3 and data.shape[0] in (1, 3):
+            data = np.moveaxis(data, 0, -1)
+        return data
+    if ext in {".tif", ".tiff"}:
+        import tifffile
+
+        return np.asarray(tifffile.imread(path))
+    from PIL import Image
+
+    return np.asarray(Image.open(path))

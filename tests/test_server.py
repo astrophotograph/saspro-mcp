@@ -159,3 +159,102 @@ async def test_roots_env_is_colon_separated(monkeypatch: pytest.MonkeyPatch) -> 
 
 async def test_parse_tool_list_empty() -> None:
     assert parse_tool_list("") == []
+
+
+async def test_recipe_without_gradient_removal_swaps_abe_for_pedestal(work: Path) -> None:
+    r = await server.run_recipe(
+        "osc_quick", str(work / "in.fits"), str(work / "o.tif"), gradient_removal=False
+    )
+    ids = [s.command_id for s in r.steps]
+    assert r.ok and ids[0] == "pedestal" and "abe" not in ids
+
+
+async def test_sanity_warnings_flag_broken_outputs(work: Path) -> None:
+    good = np.full((8, 8, 3), 0.2, dtype=np.float32)
+    tifffile.imwrite(work / "good.tif", good, photometric="rgb")
+    assert imaging.sanity_warnings(work / "good.tif") == []
+    huge = good * 1700  # what a runaway gradient removal leaves
+    tifffile.imwrite(work / "huge.tif", huge, photometric="rgb")
+    assert any("outside 0..1" in w for w in imaging.sanity_warnings(work / "huge.tif"))
+    red = good.copy()
+    red[..., 0], red[..., 1] = 1.0, 0.0
+    tifffile.imwrite(work / "red.tif", red, photometric="rgb")
+    warned = imaging.sanity_warnings(work / "red.tif")
+    assert any("R is white" in w for w in warned) and any("G is black" in w for w in warned)
+    assert imaging.sanity_warnings(work / "in.fits")[0].startswith("could not read")
+
+
+async def test_pipeline_result_carries_warnings(work: Path) -> None:
+    # the fake writes text, not an image: the server must say it could not check it
+    r = await server.run_tool("abe", str(work / "in.fits"), str(work / "o.tif"))
+    assert r.ok and r.warnings and "could not read" in r.warnings[0]
+
+
+async def test_stack_plan_and_job_lifecycle(work: Path) -> None:
+    lights = work / "lights"
+    lights.mkdir()
+    plan = await server.stack_plan([str(lights)])
+    assert plan["groups"][0]["frames"] == 3 and plan["argv"][0] == "quickstack"
+    job = await server.start_stack([str(lights)], str(work / "stacks"))
+    assert job.state in ("running", "succeeded")
+    done = await server.get_job(job.id, wait_seconds=20)
+    assert done.state == "succeeded" and done.outputs == [str(work / "stacks" / "QS_M1.fit")]
+    assert "stacking" in done.log_tail and done.result and done.result["ok"]
+    assert [j.id for j in server.list_jobs()][-1] == job.id
+
+
+async def test_full_stack_passes_options_and_quick_refuses_them(work: Path) -> None:
+    lights = work / "lights"
+    lights.mkdir()
+    (work / "bias.fit").write_text("b")
+    job = await server.start_stack(
+        [str(lights)], str(work / "st"), mode="full", bias=str(work / "bias.fit"),
+        drizzle=2, rejection="winsorized", recommended_settings=True,
+    )  # fmt: skip
+    done = await server.get_job(job.id, wait_seconds=20)
+    assert done.state == "succeeded" and done.outputs == [str(work / "st" / "QS_M1.fit")]
+    argv = done.result["argv"]
+    assert argv[0] == "stack" and "--recommended" in argv
+    assert argv[argv.index("--drizzle") + 1] == "2"
+    assert argv[argv.index("--rejection") + 1] == "winsorized"
+    with pytest.raises(ValueError):
+        await server.start_stack([str(lights)], str(work / "st2"), drizzle=2)
+    with pytest.raises(ValueError):
+        await server.start_stack([str(lights)], str(work / "st2"), bias=str(work / "bias.fit"))
+
+
+async def test_failed_job_reports_error(work: Path) -> None:
+    broken = work / "broken"
+    broken.mkdir()
+    job = await server.start_stack([str(broken)], str(work / "stacks"))
+    done = await server.get_job(job.id, wait_seconds=20)
+    assert done.state == "failed" and done.error == "ERROR: no frames could be aligned"
+    assert done.outputs == []
+
+
+async def test_cancel_stops_a_running_job(work: Path) -> None:
+    slow = work / "slow"
+    slow.mkdir()
+    job = await server.start_stack([str(slow)], str(work / "stacks"))
+    assert (await server.get_job(job.id, wait_seconds=0.5)).state == "running"
+    done = await server.cancel_job(job.id)
+    assert done.state == "cancelled" and done.seconds < 30
+    with pytest.raises(ValueError):
+        await server.get_job("nope", wait_seconds=0)
+
+
+async def test_stack_paths_are_checked(work: Path, tmp_path: Path) -> None:
+    lights = work / "lights"
+    lights.mkdir()
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    with pytest.raises(paths.PathRefused):
+        await server.start_stack([str(outside)], str(work / "stacks"))
+    with pytest.raises(paths.PathRefused):
+        await server.start_stack([str(lights)], str(outside / "stacks"))
+    with pytest.raises(paths.PathRefused):  # stacks must not land among the frames' parents
+        await server.start_stack([str(lights)], str(work))
+    with pytest.raises(paths.PathRefused):
+        await server.start_stack([str(lights)], str(lights))
+    with pytest.raises(ValueError):
+        await server.start_stack([], str(work / "stacks"))

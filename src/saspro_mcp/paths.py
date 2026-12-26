@@ -41,3 +41,23 @@ def resolve_output(path: str, roots: list[Path], source: Path, overwrite: bool) 
     if not p.parent.is_dir():
         raise PathRefused(f"output directory does not exist: {p.parent}")
     return p
+
+
+def resolve_existing(path: str, roots: list[Path]) -> Path:
+    """A file or folder that exists (frames are given as either)."""
+    p = resolve(path, roots)
+    if not p.exists():
+        raise PathRefused(f"does not exist: {p}")
+    return p
+
+
+def resolve_output_dir(path: str, roots: list[Path], inputs: list[Path]) -> Path:
+    """A folder to write into: made if its parent exists, and never one of the inputs."""
+    p = resolve(path, roots)
+    if p.exists() and not p.is_dir():
+        raise PathRefused(f"output must be a folder, and this is a file: {p}")
+    if any(p == i or i.is_relative_to(p) for i in inputs):
+        raise PathRefused("output folder must not be, or contain, an input: keep stacks apart")
+    if not p.exists() and not p.parent.is_dir():
+        raise PathRefused(f"output folder's parent does not exist: {p.parent}")
+    return p

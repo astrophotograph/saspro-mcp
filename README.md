@@ -17,6 +17,8 @@ setting gives the same pixels here as in the app.
 | `run_tool` | One tool on one image |
 | `run_pipeline` | Several tools in order, one output |
 | `list_recipes` / `run_recipe` | Tested step sequences (`osc_broadband`, `osc_quick`, `mono_stretch`) |
+| `stack_plan` | What stacking a set of raw frames would make, without stacking |
+| `start_stack` / `get_job` / `cancel_job` / `list_jobs` | Stack raw frames as a background job (`quick`: Quick Stack; `full`: the Stacking Suite pipeline, which needs SASpro's torch runtime, CPU or GPU) |
 | `plate_solve` | Solve an image, write a copy with WCS |
 | `image_info` | Size, per-channel statistics, linear or not, FITS keywords, solved or not |
 | `preview` | A small JPEG to look at (display-stretched when the image is linear) |
@@ -54,6 +56,9 @@ The order was worked out on a real one-shot-colour galaxy stack:
   channel to the same median and undoes the colour calibration.
 - After SPCC, Remove Green is unnecessary, and after a stretch it tints the sky.
 - Background Neutralization after SPCC halves the leftover sky colour offset.
+- Gradient removal (`abe`) blew up on a frame filled by a bright nebula (Seestar M42):
+  `run_recipe(..., gradient_removal=false)` swaps it for `pedestal`. Results carry
+  `warnings` when the output looks wrong (samples outside 0..1, a black or white channel).
 
 ## Development
 

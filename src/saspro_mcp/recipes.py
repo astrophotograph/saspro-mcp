@@ -70,17 +70,33 @@ def mono_stretch() -> Recipe:
     )
 
 
+ABE_NOTE = (
+    "Gradient removal (abe) can blow up on a frame a bright nebula fills (seen on a Seestar "
+    "M42 stack: samples in the hundreds). If the result carries warnings, run again with "
+    "gradient_removal=false."
+)
+
+
 def all_recipes(osc_camera: str = "<your camera>", lp_filter: str = "none") -> list[Recipe]:
-    return [osc_broadband(osc_camera, lp_filter), osc_quick(), mono_stretch()]
+    found = [osc_broadband(osc_camera, lp_filter), osc_quick(), mono_stretch()]
+    for recipe in found:
+        recipe.notes.append(ABE_NOTE)
+    return found
 
 
-def get(name: str, osc_camera: str | None, lp_filter: str) -> Recipe:
+def get(name: str, osc_camera: str | None, lp_filter: str, gradient_removal: bool = True) -> Recipe:
     if name == "osc_broadband":
         if not osc_camera:
             raise ValueError("osc_broadband needs osc_camera (a name from spcc_curves)")
-        return osc_broadband(osc_camera, lp_filter)
-    if name == "osc_quick":
-        return osc_quick()
-    if name == "mono_stretch":
-        return mono_stretch()
-    raise ValueError(f"no such recipe: {name} (have: osc_broadband, osc_quick, mono_stretch)")
+        recipe = osc_broadband(osc_camera, lp_filter)
+    elif name == "osc_quick":
+        recipe = osc_quick()
+    elif name == "mono_stretch":
+        recipe = mono_stretch()
+    else:
+        raise ValueError(f"no such recipe: {name} (have: osc_broadband, osc_quick, mono_stretch)")
+    if not gradient_removal:
+        # Without abe nothing takes the sky pedestal off, and the colour steps need it gone.
+        kept = [s for s in recipe.steps if s.command_id != "abe"]
+        recipe.steps = [Step(command_id="pedestal"), *kept]
+    return recipe

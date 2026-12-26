@@ -54,6 +54,41 @@ def main() -> int:
             )
         )
         return 0
+    if a[:1] in (["quickstack"], ["stack"]):
+        import os
+        import time
+
+        frames = a[
+            a.index("-i") + 1 : next(i for i, x in enumerate(a) if x.startswith("-") and i > 1)
+        ]
+        if "--list" in a:
+            print(
+                json.dumps(
+                    {
+                        "groups": [{"target": "M 1", "frames": 3, "name": "QS_M1"}],
+                        "inputs": frames,
+                        "argv": a,
+                    }
+                )
+            )
+            return 0
+        print("   stacking…", file=sys.stderr, flush=True)
+        if any("slow" in f for f in frames):
+            time.sleep(60)
+        if any("broken" in f for f in frames):
+            print("ERROR: no frames could be aligned", file=sys.stderr)
+            return 1
+        out_dir = opt(a, "-o")
+        os.makedirs(out_dir, exist_ok=True)
+        out = os.path.join(out_dir, "QS_M1.fit")
+        with open(out, "w") as f:
+            f.write("stack")
+        if a[0] == "stack":  # the full pipeline names its files under "stacks"
+            result = {"ok": True, "stacks": [out], "errors": [], "argv": a}
+        else:
+            result = {"ok": True, "groups": [{"ok": True, "output": out, "used": 3}], "argv": a}
+        print(json.dumps(result))
+        return 0
     if a[:1] == ["solve"]:
         if "bad" in opt(a, "-i"):
             print("ERROR: no solution", file=sys.stderr)

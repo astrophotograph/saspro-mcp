@@ -22,6 +22,9 @@ class Settings(BaseSettings):
         "Empty means anywhere, which is only accepted on stdio.",
     )
     timeout_seconds: float = Field(default=1800.0, gt=0)
+    job_timeout_seconds: float = Field(
+        default=43200.0, gt=0, description="Upper limit for one stacking job."
+    )
     transport: Literal["stdio", "streamable-http"] = "stdio"
     host: str = "127.0.0.1"
     port: int = 8765
