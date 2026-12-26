@@ -1,7 +1,8 @@
-"""Long SASpro runs (stacking) as background jobs: start one, poll it, cancel it.
+"""Long SASpro runs (stacking, Cosmic Clarity) as background jobs: start, poll, cancel.
 
-A job is one setiastrosuitepro subprocess. Its stdout (the --json result) and stderr (the
-progress log) go to files in a private temp folder, so a poll can show the log so far.
+A job is one or more setiastrosuitepro subprocesses run in order (its stages); it stops at
+the first that fails. Each stage's stdout and stderr go to files in a private temp folder,
+so a poll can show the log so far.
 Jobs live in this server process: a restart forgets them (the subprocesses are killed).
 """
 
@@ -41,8 +42,12 @@ class Job(BaseModel):
         default=None, description="SASpro's own JSON result, when it printed one."
     )
     error: str | None = None
+    stage: str | None = Field(
+        default=None, description="For a job of several steps: the one in hand, e.g. '2/4 sharpen'."
+    )
     progress: int | None = Field(
-        default=None, description="Percent done, for jobs that report it (Cosmic Clarity)."
+        default=None,
+        description="Percent done of the step in hand, when it reports it (Cosmic Clarity).",
     )
     warnings: list[str] = Field(
         default_factory=list,
@@ -52,16 +57,34 @@ class Job(BaseModel):
 
 
 @dataclass
+class Stage:
+    """One subprocess of a job."""
+
+    name: str
+    args: list[str]
+    # Does stdout carry a --json result (stack, process), or progress lines (cc)?
+    json_result: bool = True
+    # A file the stage must have written for it to count as done.
+    writes: Path | None = None
+
+
+@dataclass
 class _Running:
     id: str
     kind: str
-    proc: asyncio.subprocess.Process
+    stages: list[Stage]
     folder: Path
     started: float
+    current: int = 0
+    proc: asyncio.subprocess.Process | None = None
+    code: int | None = None
     ended: float | None = None
     cancelled: bool = False
-    # (scratch, final): the run writes scratch; it becomes final only if the run succeeds.
+    failure: str | None = None
+    # (scratch, final): the last stage writes scratch; it becomes final only on success.
     move: tuple[Path, Path] | None = None
+    # Files to delete when the job ends, however it ends.
+    cleanup: list[Path] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     done: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -71,15 +94,33 @@ class JobManager:
         self._settings = settings
         self._jobs: dict[str, _Running] = {}
 
-    async def start(self, kind: str, args: list[str], move: tuple[Path, Path] | None = None) -> Job:
+    async def start(
+        self,
+        kind: str,
+        stages: list[Stage],
+        move: tuple[Path, Path] | None = None,
+        cleanup: list[Path] | None = None,
+    ) -> Job:
         folder = Path(tempfile.mkdtemp(prefix="saspro-mcp-job-"))
+        job = _Running(id=uuid.uuid4().hex[:10], kind=kind, stages=stages, folder=folder,
+                       started=time.monotonic(), move=move, cleanup=cleanup or [])  # fmt: skip
+        await self._spawn(job)  # the first stage starts here, so a missing binary is raised
+        self._jobs[job.id] = job
+        asyncio.get_running_loop().create_task(self._watch(job))
+        return self._view(job)
+
+    async def _spawn(self, job: _Running) -> None:
         env = dict(os.environ)
         env.setdefault("QT_QPA_PLATFORM", "offscreen")
-        with (folder / "stdout").open("wb") as out, (folder / "stderr").open("wb") as err:
+        n = job.current
+        with (
+            (job.folder / f"stdout{n}").open("wb") as out,
+            (job.folder / f"stderr{n}").open("wb") as err,
+        ):
             try:
-                proc = await asyncio.create_subprocess_exec(
+                job.proc = await asyncio.create_subprocess_exec(
                     self._settings.bin,
-                    *args,
+                    *job.stages[n].args,
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=out,
                     stderr=err,
@@ -88,27 +129,46 @@ class JobManager:
                 )
             except FileNotFoundError as e:
                 raise RuntimeError(f"SASpro executable not found: {self._settings.bin}") from e
-        job = _Running(id=uuid.uuid4().hex[:10], kind=kind, proc=proc, folder=folder,
-                       started=time.monotonic(), move=move)  # fmt: skip
-        self._jobs[job.id] = job
-        asyncio.get_running_loop().create_task(self._watch(job))
-        return self._view(job)
+
+    async def _run_stages(self, job: _Running) -> None:
+        while True:
+            assert job.proc is not None
+            job.code = await job.proc.wait()
+            stage = job.stages[job.current]
+            if job.cancelled or job.code != 0:
+                return
+            if stage.json_result and not (_json_object(self._out(job)) or {}).get("ok", True):
+                job.code = 1
+                return
+            if stage.writes and not stage.writes.is_file():
+                job.code, job.failure = 1, "SASpro exited cleanly but wrote no output file"
+                return
+            if job.current + 1 == len(job.stages):
+                return
+            job.current += 1
+            await self._spawn(job)
 
     async def _watch(self, job: _Running) -> None:
         try:
-            await asyncio.wait_for(job.proc.wait(), self._settings.job_timeout_seconds)
+            await asyncio.wait_for(self._run_stages(job), self._settings.job_timeout_seconds)
         except TimeoutError:
             job.cancelled = True
-            _signal_group(job.proc, signal.SIGKILL)
-            await job.proc.wait()
+            if job.proc is not None:
+                _signal_group(job.proc, signal.SIGKILL)
+                await job.proc.wait()
+        except Exception as e:  # a later stage could not be started
+            job.code, job.failure = 1, str(e)
         if job.move:
             scratch, final = job.move
-            if job.proc.returncode == 0 and not job.cancelled and scratch.is_file():
+            if job.code == 0 and not job.cancelled and scratch.is_file():
                 scratch.replace(final)
                 with contextlib.suppress(Exception):
                     job.warnings = await asyncio.to_thread(imaging.sanity_warnings, final)
             else:
                 scratch.unlink(missing_ok=True)
+        for path in job.cleanup:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
         job.ended = time.monotonic()
         job.done.set()
 
@@ -124,11 +184,13 @@ class JobManager:
         job = self._find(job_id)
         if not job.done.is_set():
             job.cancelled = True
-            _signal_group(job.proc, signal.SIGINT)
+            if job.proc is not None:
+                _signal_group(job.proc, signal.SIGINT)
             try:
                 await asyncio.wait_for(job.done.wait(), CANCEL_GRACE_SECONDS)
             except TimeoutError:
-                _signal_group(job.proc, signal.SIGKILL)
+                if job.proc is not None:
+                    _signal_group(job.proc, signal.SIGKILL)
                 await job.done.wait()
         return self._view(job)
 
@@ -141,38 +203,60 @@ class JobManager:
         except KeyError:
             raise ValueError(f"no such job: {job_id} (jobs do not survive a restart)") from None
 
+    def _out(self, job: _Running) -> str:
+        return _read(job.folder / f"stdout{job.current}")
+
+    def _log(self, job: _Running) -> str:
+        """Every stage's log so far. A cc stage's stdout is progress lines plus a few plain
+        ones; a JSON stage's stdout is its result and stays out of the log."""
+        parts: list[str] = []
+        many = len(job.stages) > 1
+        for n in range(job.current + 1):
+            stage = job.stages[n]
+            if many:
+                parts.append(f"--- {n + 1}/{len(job.stages)} {stage.name}")
+            if not stage.json_result:
+                out = _read(job.folder / f"stdout{n}")
+                parts += [ln for ln in re.split(r"[\r\n]+", out) if ln and "PROGRESS:" not in ln]
+            parts.append(_read(job.folder / f"stderr{n}").strip())
+        return "\n".join(p for p in parts if p)
+
     def _view(self, job: _Running) -> Job:
-        log = _read(job.folder / "stderr")
-        out = _read(job.folder / "stdout")
-        progress = None
-        if job.move:  # Cosmic Clarity: no JSON; progress lines on stdout, \r-separated
-            marks = re.findall(r"PROGRESS:\s*(\d+)%", out)
-            progress = int(marks[-1]) if marks else None
-            plain = [ln for ln in re.split(r"[\r\n]+", out) if ln and "PROGRESS:" not in ln]
-            log = "\n".join([*plain, log]).strip()
+        log = self._log(job)
         seconds = round((job.ended or time.monotonic()) - job.started, 1)
+        stage = job.stages[job.current]
+        label = f"{job.current + 1}/{len(job.stages)} {stage.name}" if len(job.stages) > 1 else None
+        progress = None
+        if not stage.json_result:
+            marks = re.findall(r"PROGRESS:\s*(\d+)%", self._out(job))
+            progress = int(marks[-1]) if marks else None
         if not job.done.is_set():
-            return Job(id=job.id, kind=job.kind, state="running", seconds=seconds,
+            return Job(id=job.id, kind=job.kind, state="running", seconds=seconds, stage=label,
                        progress=progress, log_tail=log[-LOG_TAIL_CHARS:])  # fmt: skip
-        result = None if job.move else _json_object(out)
-        code = job.proc.returncode
-        ok = code == 0 and bool((result or {}).get("ok", True))
-        state: State = "cancelled" if job.cancelled else ("succeeded" if ok else "failed")
+        result = _json_object(self._out(job)) if stage.json_result else None
+        state: State = (
+            "cancelled" if job.cancelled else ("succeeded" if job.code == 0 else "failed")
+        )
         error = None
         if state == "failed":
-            lines = [ln.strip() for ln in log.splitlines() if ln.strip()]
+            err = _read(job.folder / f"stderr{job.current}")
+            lines = [ln.strip() for ln in err.splitlines() if ln.strip()]
             marked = [ln for ln in lines if ln.startswith(("ERROR:", "FAILED:"))]
-            error = (marked or lines or [f"exit code {code}"])[-1]
+            error = (marked or lines or [f"exit code {job.code}"])[-1]
             reported = (result or {}).get("errors")
             if isinstance(reported, list) and reported:
                 error = "; ".join(str(e) for e in reported)[:1000]  # SASpro's own account
+            elif isinstance((result or {}).get("error"), str):
+                error = result["error"]
+            if job.failure:
+                error = job.failure
+            if label:
+                error = f"{stage.name}: {error}"
         outputs = _outputs(result)
-        if job.move and state == "succeeded":
-            if job.move[1].is_file():
-                outputs = [str(job.move[1])]
-            else:
-                state, error = "failed", "SASpro exited cleanly but wrote no output file"
+        if job.move:
+            outputs = [str(job.move[1])] if state == "succeeded" else []
         return Job(id=job.id, kind=job.kind, state=state, seconds=seconds,
+                   stage=label if state != "succeeded" else None,
                    outputs=outputs, result=result, error=error, progress=progress,
                    warnings=job.warnings, log_tail=log[-LOG_TAIL_CHARS:])  # fmt: skip
 

@@ -20,6 +20,7 @@ setting gives the same pixels here as in the app.
 | `stack_plan` | What stacking a set of raw frames would make, without stacking |
 | `start_stack` / `get_job` / `cancel_job` / `list_jobs` | Stack raw frames as a background job (`quick`: Quick Stack; `full`: the Stacking Suite pipeline, which needs SASpro's torch runtime, CPU or GPU) |
 | `start_cosmic_clarity` | Cosmic Clarity (AI4) sharpen, denoise or both, as a background job with percent done; needs SASpro's torch runtime and its AI4 models |
+| `start_process` | A linear stack to a finished image in one background job: a recipe's linear steps, Cosmic Clarity sharpen, the stretch, Cosmic Clarity denoise |
 | `plate_solve` | Solve an image, write a copy with WCS |
 | `image_info` | Size, per-channel statistics, linear or not, FITS keywords, solved or not |
 | `preview` | A small JPEG to look at (display-stretched when the image is linear) |

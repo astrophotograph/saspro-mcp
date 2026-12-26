@@ -2,6 +2,7 @@
 """Stands in for setiastrosuitepro in tests: same arguments, same output shapes."""
 
 import json
+import os
 import sys
 
 LIST = """Tools (setiastrosuitepro process TOOL --help for each one's options):
@@ -26,6 +27,9 @@ def opt(args: list[str], name: str) -> str:
 
 def main() -> int:
     a = sys.argv[1:]
+    if os.environ.get("FAKE_SASPRO_LOG"):  # one line of argv per run, for tests of chains
+        with open(os.environ["FAKE_SASPRO_LOG"], "a") as f:
+            f.write(json.dumps(a) + "\n")
     if a[:2] == ["process", "list"]:
         print(LIST, end="")
         return 0
@@ -55,7 +59,6 @@ def main() -> int:
         )
         return 0
     if a[:1] in (["quickstack"], ["stack"]):
-        import os
         import time
 
         frames = a[

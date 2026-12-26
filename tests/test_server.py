@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -322,4 +323,62 @@ async def test_refusals_reach_the_client_with_their_message(work: Path) -> None:
         assert not isinstance(caught.value, UnexpectedToolError)
         assert expect in str(caught.value)
     tools = {t.name: t for t in await server.mcp.list_tools()}
-    assert len(tools) == 16 and "path" in tools["image_info"].input_schema["properties"]
+    assert len(tools) == 17 and "path" in tools["image_info"].input_schema["properties"]
+
+
+def _runs(log: Path) -> list[list[str]]:
+    return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+async def test_process_job_chains_recipe_and_cosmic_clarity(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = work.parent / "runs.log"
+    monkeypatch.setenv("FAKE_SASPRO_LOG", str(log))
+    out = work / "done.tif"
+    job = await server.start_process("osc_quick", str(work / "in.fits"), str(out), gpu=False)
+    done = await server.get_job(job.id, wait_seconds=20)
+    assert done.state == "succeeded" and done.outputs == [str(out)] and done.stage is None
+    runs = _runs(log)
+    assert [r[:2] for r in runs] == [
+        ["process", "pipeline"], ["cc", "sharpen"], ["process", "pipeline"], ["cc", "denoise"],
+    ]  # fmt: skip
+    ids = [[s["command_id"] for s in json.loads(r[r.index("--steps") + 1])] for r in runs[::2]]
+    assert ids == [["abe", "background_neutral", "white_balance"], ["stat_stretch"]]
+    # each step reads what the one before wrote, from the input to the output's scratch name
+    assert runs[0][runs[0].index("-i") + 1] == str(work / "in.fits")
+    for before, after in zip(runs, runs[1:], strict=False):
+        assert after[after.index("-i") + 1] == before[before.index("-o") + 1]
+    assert "--no-gpu" in runs[1] and "--no-gpu" in runs[3]
+    assert sorted(p.name for p in work.iterdir()) == ["done.tif", "in.fits"]
+    assert "--- 4/4 denoise" in done.log_tail
+
+    log.unlink()
+    job = await server.start_process(
+        "mono_stretch", str(work / "in.fits"), str(work / "m.tif"), sharpen=False, denoise=False,
+        gradient_removal=False,
+    )  # fmt: skip
+    assert (await server.get_job(job.id, wait_seconds=20)).state == "succeeded"
+    assert [r[:2] for r in _runs(log)] == [["process", "pipeline"]] * 2
+
+
+async def test_process_job_stops_at_a_failed_step_and_leaves_nothing(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = work.parent / "runs.log"
+    monkeypatch.setenv("FAKE_SASPRO_LOG", str(log))
+    monkeypatch.setattr(server, "STRETCHES", ("stat_stretch", "explode"))
+    monkeypatch.setattr(
+        server.recipes, "get",
+        lambda *a, **k: recipes.Recipe(name="x", description="", steps=[
+            Step(command_id="abe"), Step(command_id="explode")]),
+    )  # fmt: skip
+    out = work / "done.tif"
+    out.write_text("keep me")
+    job = await server.start_process("osc_quick", str(work / "in.fits"), str(out), overwrite=True)
+    done = await server.get_job(job.id, wait_seconds=20)
+    assert done.state == "failed" and done.stage == "3/4 stretch"
+    assert done.error == "stretch: FAILED: Explode: it exploded"
+    assert len(_runs(log)) == 3 and done.outputs == []
+    assert out.read_text() == "keep me"
+    assert sorted(p.name for p in work.iterdir()) == ["done.tif", "in.fits"]

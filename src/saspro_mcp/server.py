@@ -22,7 +22,7 @@ from pydantic import Field
 
 from . import imaging, paths, recipes
 from .config import Settings
-from .jobs import Job, JobManager
+from .jobs import Job, JobManager, Stage
 from .models import ImageInfo, Recipe, RunResult, SolveResult, Step, ToolInfo
 from .runner import Completed, parse_tool_list, run
 
@@ -44,7 +44,8 @@ mcp = MCPServer(
         "what would be stacked, start_stack starts it, get_job waits for it. "
         "start_cosmic_clarity (AI sharpen / denoise) is a background job too: sharpen "
         "the linear image after colour calibration, and denoise after the stretch (a "
-        "stretch brings back most of the noise a linear denoise removed)."
+        "stretch brings back most of the noise a linear denoise removed). start_process "
+        "does the whole of that in one job: recipe, sharpen, stretch, denoise."
     ),
 )
 
@@ -393,7 +394,8 @@ async def start_stack(
             args += ["--rejection", rejection]
         if recommended_settings:
             args.append("--recommended")
-    return await jobs.start("quickstack" if mode == "quick" else "stack", args)
+    kind = "quickstack" if mode == "quick" else "stack"
+    return await jobs.start(kind, [Stage(kind, args)])
 
 
 @tool
@@ -460,7 +462,92 @@ async def start_cosmic_clarity(
         args.append("--denoise-lite")
     if gpu is not None:
         args.append("--gpu" if gpu else "--no-gpu")
-    return await jobs.start(f"cc_{operation}", args, move=(scratch, dst))
+    stage = Stage(operation, args, json_result=False, writes=scratch)
+    return await jobs.start(f"cc_{operation}", [stage], move=(scratch, dst))
+
+
+STRETCHES = ("stat_stretch", "star_stretch")
+
+
+@tool
+async def start_process(
+    recipe: Annotated[
+        Literal["osc_broadband", "osc_quick", "mono_stretch"],
+        Field(description="A recipe name from list_recipes."),
+    ],
+    input: InputPath,
+    output: OutputPath,
+    osc_camera: Annotated[
+        str | None,
+        Field(description="osc_broadband only: the camera, as spcc_curves spells it."),
+    ] = None,
+    lp_filter: Annotated[
+        str,
+        Field(description="osc_broadband only: light-pollution filter curve, or 'none'."),
+    ] = "none",
+    gradient_removal: Annotated[
+        bool,
+        Field(
+            description="Remove gradients first (abe). Turn off when a bright nebula fills "
+            "the frame and the result comes back with warnings."
+        ),
+    ] = True,
+    sharpen: Annotated[bool, Field(description="Cosmic Clarity sharpen, while linear.")] = True,
+    denoise: Annotated[
+        bool, Field(description="Cosmic Clarity denoise, after the stretch.")
+    ] = True,
+    denoise_luma: Annotated[
+        float | None, Field(ge=0, le=1, description="Luminance denoise strength.")
+    ] = None,
+    gpu: Annotated[
+        bool | None, Field(description="Use the GPU. Default: yes when SASpro finds one.")
+    ] = None,
+    overwrite: Overwrite = False,
+) -> Job:
+    """A linear stack to a finished image in one background job: the recipe's linear steps
+    (gradient, colour), Cosmic Clarity sharpen, the recipe's stretch, Cosmic Clarity denoise.
+    That order tested best. Returns the job at once; poll it with get_job, which names the
+    step in hand. It stops at the first step that fails, and the output appears only if all
+    succeed. With both AI steps on a CPU, expect roughly 90 s per megapixel for colour."""
+    chosen = recipes.get(recipe, osc_camera, lp_filter, gradient_removal)
+    cut = next(
+        (i for i, s in enumerate(chosen.steps) if s.command_id in STRETCHES), len(chosen.steps)
+    )
+    linear, stretch = chosen.steps[:cut], chosen.steps[cut:]
+    src = paths.resolve_input(input, settings.roots)
+    dst = paths.resolve_output(output, settings.roots, src, overwrite)
+    tag = uuid.uuid4().hex[:8]
+
+    def between(step: str) -> Path:  # intermediates sit beside the output, hidden, as FITS
+        return dst.with_name(f".{dst.stem}.{tag}.{step}.fits")
+
+    final = dst.with_name(f".{dst.stem}.{tag}.final{dst.suffix}")
+    cc_common = [] if gpu is None else ["--gpu" if gpu else "--no-gpu"]
+    plan: list[tuple[str, str, list[Step] | list[str]]] = []
+    if linear:
+        plan.append(("calibrate", "pipeline", linear))
+    if sharpen:
+        plan.append(("sharpen", "cc", cc_common))
+    if stretch:
+        plan.append(("stretch", "pipeline", stretch))
+    if denoise:
+        luma = [] if denoise_luma is None else ["--denoise-luma", str(denoise_luma)]
+        plan.append(("denoise", "cc", [*luma, *cc_common]))
+    stages: list[Stage] = []
+    made: list[Path] = []
+    here = src
+    for n, (name, how, what) in enumerate(plan):
+        there = final if n + 1 == len(plan) else between(name)
+        if how == "pipeline":
+            steps_json = json.dumps([s.model_dump() for s in what])  # type: ignore[union-attr]
+            args = ["process", "pipeline", "-i", str(here), "-o", str(there), "--json"]
+            args += ["--steps", steps_json, "--overwrite"]
+        else:
+            args = ["cc", name, "-i", str(here), "-o", str(there), *what]  # type: ignore[list-item]
+        stages.append(Stage(name, args, json_result=how == "pipeline", writes=there))
+        made.append(there)
+        here = there
+    return await jobs.start("process", stages, move=(final, dst), cleanup=made[:-1])
 
 
 @tool
