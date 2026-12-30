@@ -508,6 +508,15 @@ async def start_process(
         ),
     ] = True,
     sharpen: Annotated[bool, Field(description="Cosmic Clarity sharpen, while linear.")] = True,
+    stretch: Annotated[
+        bool,
+        Field(
+            description="Run the recipe's stretch. Turn off to get the calibrated (and "
+            "sharpened) image back still linear, to stretch elsewhere: give the output a "
+            ".fit or .xisf name, and turn denoise off as well unless you want it denoised "
+            "while linear."
+        ),
+    ] = True,
     denoise: Annotated[
         bool, Field(description="Cosmic Clarity denoise, after the stretch.")
     ] = True,
@@ -528,7 +537,7 @@ async def start_process(
     cut = next(
         (i for i, s in enumerate(chosen.steps) if s.command_id in STRETCHES), len(chosen.steps)
     )
-    linear, stretch = chosen.steps[:cut], chosen.steps[cut:]
+    linear, stretch_steps = chosen.steps[:cut], chosen.steps[cut:] if stretch else []
     src = paths.resolve_input(input, settings.where)
     dst = paths.resolve_output(output, settings.where, src, overwrite)
     tag = uuid.uuid4().hex[:8]
@@ -543,11 +552,13 @@ async def start_process(
         plan.append(("calibrate", "pipeline", linear))
     if sharpen:
         plan.append(("sharpen", "cc", cc_common))
-    if stretch:
-        plan.append(("stretch", "pipeline", stretch))
+    if stretch_steps:
+        plan.append(("stretch", "pipeline", stretch_steps))
     if denoise:
         luma = [] if denoise_luma is None else ["--denoise-luma", str(denoise_luma)]
         plan.append(("denoise", "cc", [*luma, *cc_common]))
+    if not plan:
+        raise ValueError("nothing to do: this recipe has no linear steps and every stage is off")
     stages: list[Stage] = []
     made: list[Path] = []
     here = src

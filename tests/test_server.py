@@ -362,6 +362,35 @@ async def test_process_job_chains_recipe_and_cosmic_clarity(
     assert [r[:2] for r in _runs(log)] == [["process", "pipeline"]] * 2
 
 
+async def test_process_job_without_the_stretch_returns_linear_data(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = work.parent / "runs.log"
+    monkeypatch.setenv("FAKE_SASPRO_LOG", str(log))
+    out = work / "lin.fit"
+    job = await server.start_process(
+        "osc_quick", str(work / "in.fits"), str(out), stretch=False, denoise=False
+    )
+    done = await server.get_job(job.id, wait_seconds=20)
+    assert done.state == "succeeded" and done.outputs == [str(out)]
+    runs = _runs(log)
+    assert [r[:2] for r in runs] == [["process", "pipeline"], ["cc", "sharpen"]]
+    steps = [s["command_id"] for s in json.loads(runs[0][runs[0].index("--steps") + 1])]
+    assert steps == ["abe", "background_neutral", "white_balance"]  # no stat_stretch
+    assert sorted(p.name for p in work.iterdir()) == ["in.fits", "lin.fit"]
+
+    monkeypatch.setattr(
+        server.recipes, "get",
+        lambda *a, **k: recipes.Recipe(name="x", description="", steps=[
+            Step(command_id="stat_stretch")]),
+    )  # fmt: skip
+    with pytest.raises(ValueError, match="nothing to do"):
+        await server.start_process(
+            "mono_stretch", str(work / "in.fits"), str(work / "n.fit"),
+            sharpen=False, stretch=False, denoise=False,
+        )  # fmt: skip
+
+
 async def test_process_job_stops_at_a_failed_step_and_leaves_nothing(
     work: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
