@@ -44,11 +44,58 @@ SASPRO_MCP_BIN=/path/to/setiastrosuitepro uv run saspro-mcp        # stdio
 | `SASPRO_MCP_ROOTS` | (none) | `:`-separated directories image paths must be inside |
 | `SASPRO_MCP_TRANSPORT` | `stdio` | `stdio` or `streamable-http` |
 | `SASPRO_MCP_HOST` / `SASPRO_MCP_PORT` | `127.0.0.1` / `8765` | For `streamable-http` |
+| `SASPRO_MCP_WORKSPACE` | (none) | The directory `/files` serves; also a root |
+| `SASPRO_MCP_TOKEN_FILE` | (none) | File holding the bearer token (first line) |
+| `SASPRO_MCP_TOKEN` | (none) | The token itself; prefer the file |
+| `SASPRO_MCP_MAX_UPLOAD_BYTES` | 4 GiB | Largest file `/files` accepts |
+| `SASPRO_MCP_WORKSPACE_MAX_AGE_HOURS` | `168` | Workspace files older than this are removed |
+| `SASPRO_MCP_MAX_RUNNING_JOBS` | `0` | Background jobs at once; 0 is no limit |
 | `SASPRO_MCP_TIMEOUT_SECONDS` | `1800` | Per SASpro run |
 
-With `streamable-http` the server refuses to start unless `SASPRO_MCP_ROOTS` is set. It
-has no authentication of its own: put it behind the mesh and an authenticating proxy, and
-do not bind it to a public address.
+## As a network service
+
+With `SASPRO_MCP_TRANSPORT=streamable-http` the server is for clients on other machines:
+SASpro and its GPU are on one host, the images somewhere else. It refuses to start
+without a root or a workspace, and without a token unless it listens on loopback.
+
+Every request needs `Authorization: Bearer <token>`; only `GET /healthz` is open. The
+server speaks plain HTTP: put TLS in front of it (a reverse proxy) and listen on an
+address only that proxy and your own network reach.
+
+| Endpoint | What it does |
+|---|---|
+| `POST /mcp` | The MCP endpoint (streamable HTTP), for MCP clients |
+| `PUT /files/<name>` | Upload into the workspace. Streams to disk; `201` new, `200` replaced. Answers `{name, bytes, sha256}`. Send `X-Content-SHA256` to have it checked (`422` on mismatch, nothing kept) |
+| `GET /files/<name>` | Download |
+| `DELETE /files/<name>` | Remove (`204`) |
+| `GET /files` | `{workspace, files: [{name, bytes, modified}]}` |
+| `GET /tools` | Tool names with their one-line summaries |
+| `POST /tools/<name>` | Call a tool: the body is a JSON object of its arguments, the answer its result as JSON (`preview` answers a JPEG). `400 {"error"}` when the tool refuses, `422` with `details` for bad arguments |
+
+A `<name>` is a path inside the workspace, such as `m33/in.fit`: no leading slash, no
+`..`, no part starting with a dot. Tools take the same names wherever they take a path
+(an absolute path inside the workspace works too), and make an output's folder if it is
+missing. Results give absolute server paths; `GET /files` gives the workspace's own path
+if you need to turn one back into a name. Files a week old are removed.
+
+`/tools/<name>` is there so a script or a service can use the server without an MCP
+client:
+
+```sh
+B=https://saspro.example.net; H="Authorization: Bearer $(cat token)"
+curl -H "$H" -T stack.fit "$B/files/m33/in.fit"
+curl -H "$H" -X POST "$B/tools/start_process" -d '{"recipe": "osc_broadband",
+  "input": "m33/in.fit", "output": "m33/out.tif",
+  "osc_camera": "ZWO Seestar S30 (UV/IR-cut filter)"}'          # -> {"id": "ab12…", …}
+curl -H "$H" -X POST "$B/tools/get_job" -d '{"job_id": "ab12…", "wait_seconds": 55}'
+curl -H "$H" -o out.tif "$B/files/m33/out.tif"
+```
+
+An MCP client connects to `$B/mcp` with the same header, for example
+`claude mcp add --transport http saspro $B/mcp --header "Authorization: Bearer …"`.
+
+`deploy/saspro-mcp.service` is a systemd user unit for it, with its settings in
+`deploy/saspro-mcp.env.example`. Jobs live in the server process: a restart ends them.
 
 ## Recipes
 

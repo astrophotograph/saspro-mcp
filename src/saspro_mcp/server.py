@@ -20,7 +20,7 @@ from mcp.server.mcpserver import Image
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
-from . import imaging, paths, recipes
+from . import http, imaging, paths, recipes
 from .config import Settings
 from .jobs import Job, JobManager, Stage
 from .models import ImageInfo, Recipe, RunResult, SolveResult, Step, ToolInfo
@@ -33,7 +33,9 @@ mcp = MCPServer(
     "saspro",
     instructions=(
         "Seti Astro Suite Pro, headless: astrophotography processing on image files "
-        "(FITS, XISF, TIFF, PNG, JPEG). Paths are absolute, on the server's filesystem. "
+        "(FITS, XISF, TIFF, PNG, JPEG). Paths are on the server's filesystem: absolute, "
+        "or on a server with a workspace a name inside it (files get there by HTTP PUT "
+        "to /files/<name> and come back by GET). "
         "Typical use: image_info to see what a file is, then run_recipe (list_recipes "
         "names the tested ones) or run_pipeline with your own steps, then preview to look "
         "at the result. list_tools and tool_help describe each tool and its preset keys. "
@@ -48,6 +50,10 @@ mcp = MCPServer(
         "does the whole of that in one job: recipe, sharpen, stretch, denoise."
     ),
 )
+
+
+# Every tool by name, as written: what /tools/<name> calls over HTTP.
+TOOLS: dict[str, Callable[..., Any]] = {}
 
 
 def tool[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
@@ -78,15 +84,18 @@ def tool[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
                 raise as_tool_error(e) from e
 
     mcp.tool()(wrapped)
+    TOOLS[fn.__name__] = fn
     return fn
 
 
-InputPath = Annotated[str, Field(description="Absolute path of the image to read.")]
+InputPath = Annotated[
+    str, Field(description="Path of the image to read: absolute, or a workspace name.")
+]
 OutputPath = Annotated[
     str,
     Field(
-        description="Absolute path to write. The extension picks the format "
-        "(.fits, .xisf, .tif, .png, .jpg)."
+        description="Path to write: absolute, or a workspace name. The extension picks "
+        "the format (.fits, .xisf, .tif, .png, .jpg)."
     ),
 ]
 Overwrite = Annotated[bool, Field(description="Replace the output file if it already exists.")]
@@ -125,8 +134,8 @@ async def _pipeline(
     try:
         if not steps:
             raise ValueError("a pipeline needs at least one step")
-        src = paths.resolve_input(input, settings.roots)
-        dst = paths.resolve_output(output, settings.roots, src, overwrite)
+        src = paths.resolve_input(input, settings.where)
+        dst = paths.resolve_output(output, settings.where, src, overwrite)
     except ValueError as e:
         return RunResult(ok=False, input=input, steps=steps, error=str(e))
     args = ["process", "pipeline", "-i", str(src), "-o", str(dst), "--json"]
@@ -250,8 +259,8 @@ async def plate_solve(
     """Plate-solve an image and write a copy with the solution (WCS) in its header. Uses the
     position in the header as a seed when there is one, and solves blind otherwise."""
     try:
-        src = paths.resolve_input(input, settings.roots)
-        dst = paths.resolve_output(output, settings.roots, src, overwrite)
+        src = paths.resolve_input(input, settings.where)
+        dst = paths.resolve_output(output, settings.where, src, overwrite)
     except ValueError as e:
         return SolveResult(ok=False, input=input, error=str(e))
     # Solve into a scratch name beside the output and move it into place only on success,
@@ -277,7 +286,7 @@ async def plate_solve(
 def image_info(path: InputPath) -> ImageInfo:
     """What an image file is: size, channels, per-channel statistics, whether it looks
     linear (unstretched), and for FITS the acquisition keywords and whether it is solved."""
-    return imaging.info(paths.resolve_input(path, settings.roots))
+    return imaging.info(paths.resolve_input(path, settings.where))
 
 
 @tool
@@ -294,13 +303,16 @@ def preview(
 ) -> Image:
     """A small JPEG of an image, to look at. A linear image is stretched for display so it
     is not black; that display stretch is not SASpro's and is not saved anywhere."""
-    src = paths.resolve_input(path, settings.roots)
+    src = paths.resolve_input(path, settings.where)
     return Image(data=imaging.preview_jpeg(src, max_size, stretch), format="jpeg")
 
 
 Frames = Annotated[
     list[str],
-    Field(description="Absolute paths of frame files, or of folders searched with subfolders."),
+    Field(
+        description="Paths (absolute, or workspace names) of frame files, or of folders "
+        "searched with subfolders."
+    ),
 ]
 StackMode = Annotated[
     Literal["quick", "full"],
@@ -318,18 +330,18 @@ def _stack_args(
     """The command and frame arguments both stacking commands share, paths checked."""
     if not inputs:
         raise ValueError("give at least one frame file or folder")
-    lights = [paths.resolve_existing(p, settings.roots) for p in inputs]
+    lights = [paths.resolve_existing(p, settings.where) for p in inputs]
     args = ["quickstack" if mode == "quick" else "stack", "-i", *map(str, lights)]
     used = list(lights)
     for flag, group in (("--darks", darks), ("--flats", flats)):
         if group:
-            found = [paths.resolve_existing(p, settings.roots) for p in group]
+            found = [paths.resolve_existing(p, settings.where) for p in group]
             args += [flag, *map(str, found)]
             used += found
     if bias:
         if mode == "quick":
             raise ValueError("Quick Stack does not use bias frames; use mode='full'")
-        found_bias = paths.resolve_input(bias, settings.roots)
+        found_bias = paths.resolve_input(bias, settings.where)
         args += ["--bias", str(found_bias)]
         used.append(found_bias)
     return args, used
@@ -357,7 +369,10 @@ async def stack_plan(
 async def start_stack(
     inputs: Frames,
     output_dir: Annotated[
-        str, Field(description="Absolute path of a folder for the stacks; made if missing.")
+        str,
+        Field(
+            description="A folder for the stacks (absolute, or a workspace name); made if missing."
+        ),
     ],
     mode: StackMode = "quick",
     darks: Annotated[list[str] | None, Field(description="Dark frames or masters.")] = None,
@@ -382,7 +397,7 @@ async def start_stack(
     get_job. One stack is written per target / filter / exposure group; existing files are
     not replaced (Quick Stack writes NAME_2, NAME_3; the full pipeline reuses its folder)."""
     args, used = _stack_args(mode, inputs, darks or [], flats or [], bias)
-    out = paths.resolve_output_dir(output_dir, settings.roots, used)
+    out = paths.resolve_output_dir(output_dir, settings.where, used)
     args += ["-o", str(out), "--json"]
     if mode == "quick":
         if drizzle or rejection or recommended_settings:
@@ -445,8 +460,8 @@ async def start_cosmic_clarity(
         raise ValueError("denoise options need operation 'denoise' or 'both'")
     if operation == "denoise" and sharpen_set:
         raise ValueError("sharpen options need operation 'sharpen' or 'both'")
-    src = paths.resolve_input(input, settings.roots)
-    dst = paths.resolve_output(output, settings.roots, src, overwrite)
+    src = paths.resolve_input(input, settings.where)
+    dst = paths.resolve_output(output, settings.where, src, overwrite)
     scratch = dst.with_name(f".{dst.stem}.cc-{uuid.uuid4().hex[:8]}{dst.suffix}")
     args = ["cc", operation, "-i", str(src), "-o", str(scratch)]
     for flag, value in (
@@ -514,8 +529,8 @@ async def start_process(
         (i for i, s in enumerate(chosen.steps) if s.command_id in STRETCHES), len(chosen.steps)
     )
     linear, stretch = chosen.steps[:cut], chosen.steps[cut:]
-    src = paths.resolve_input(input, settings.roots)
-    dst = paths.resolve_output(output, settings.roots, src, overwrite)
+    src = paths.resolve_input(input, settings.where)
+    dst = paths.resolve_output(output, settings.where, src, overwrite)
     tag = uuid.uuid4().hex[:8]
 
     def between(step: str) -> Path:  # intermediates sit beside the output, hidden, as FITS
@@ -576,12 +591,21 @@ def list_jobs() -> list[Job]:
     return jobs.list()
 
 
+http.register(mcp, settings, TOOLS)
+
+
 def main() -> None:
     settings.check()
     if settings.transport == "stdio":
         mcp.run()
-    else:
-        mcp.run(transport="streamable-http", host=settings.host, port=settings.port)
+        return
+    import uvicorn
+
+    if settings.workspace is not None:
+        from .workspace import Workspace
+
+        Workspace(settings.workspace, settings.workspace_max_age_hours).sweep()
+    uvicorn.run(http.build_app(mcp, settings), host=settings.host, port=settings.port)
 
 
 if __name__ == "__main__":

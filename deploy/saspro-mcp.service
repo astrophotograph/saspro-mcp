@@ -1,0 +1,32 @@
+# systemd user unit: saspro-mcp as a network service.
+#
+#   mkdir -p ~/.config/systemd/user ~/.config/saspro-mcp
+#   cp deploy/saspro-mcp.service ~/.config/systemd/user/
+#   cp deploy/saspro-mcp.env.example ~/.config/saspro-mcp/env     # then edit it
+#   install -m 600 /dev/stdin ~/.config/saspro-mcp/token          # paste the token, Ctrl-D
+#   systemctl --user daemon-reload && systemctl --user enable --now saspro-mcp
+#   loginctl enable-linger "$USER"                                # start at boot, not at login
+#
+# The checkout is expected at ~/saspro-mcp with its venv made (`uv sync --no-dev`); change
+# WorkingDirectory and ExecStart if it is elsewhere. The venv's own script is started, not
+# `uv run`: a user unit's PATH often has no uv on it.
+
+[Unit]
+Description=saspro-mcp: Seti Astro Suite Pro over HTTP (MCP, /files, /tools)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/saspro-mcp
+EnvironmentFile=%h/.config/saspro-mcp/env
+Environment=SASPRO_MCP_TRANSPORT=streamable-http
+Environment=SASPRO_MCP_TOKEN_FILE=%h/.config/saspro-mcp/token
+ExecStart=%h/saspro-mcp/.venv/bin/saspro-mcp
+Restart=on-failure
+RestartSec=5
+# A stop kills the SASpro runs too: jobs do not outlive the server that tracks them.
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

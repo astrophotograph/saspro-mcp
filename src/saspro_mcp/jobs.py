@@ -101,6 +101,13 @@ class JobManager:
         move: tuple[Path, Path] | None = None,
         cleanup: list[Path] | None = None,
     ) -> Job:
+        limit = self._settings.max_running_jobs
+        running = sum(1 for j in self._jobs.values() if not j.done.is_set())
+        if limit and running >= limit:
+            raise RuntimeError(
+                f"busy: {running} job{'s' if running != 1 else ''} running and this server "
+                f"runs {limit} at a time; poll get_job and start this one when it is done"
+            )
         folder = Path(tempfile.mkdtemp(prefix="saspro-mcp-job-"))
         job = _Running(id=uuid.uuid4().hex[:10], kind=kind, stages=stages, folder=folder,
                        started=time.monotonic(), move=move, cleanup=cleanup or [])  # fmt: skip
