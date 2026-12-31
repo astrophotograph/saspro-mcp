@@ -10,6 +10,8 @@ Order matters more than the settings. What the first tests on an OSC galaxy stac
 
 from __future__ import annotations
 
+from typing import Literal
+
 from .models import Recipe, Step
 
 LINKED_STRETCH = Step(command_id="stat_stretch", preset={"target_median": 0.22, "linked": True})
@@ -73,8 +75,20 @@ def mono_stretch() -> Recipe:
 ABE_NOTE = (
     "Gradient removal (abe) can blow up on a frame a bright nebula fills (seen on a Seestar "
     "M42 stack: samples in the hundreds). If the result carries warnings, run again with "
-    "gradient_removal=false."
+    "gradient='off'. Its default model also follows faint nebulosity and takes it out with "
+    "the sky: gradient='plane' fits a tilted plane only and keeps about twice as much."
 )
+
+Gradient = Literal["full", "plane", "off"]
+
+# What abe fits for each kind of gradient removal. "full" is its default: a degree-2
+# polynomial plus a local surface, which follows faint extended nebulosity as if it were
+# sky (measured on three stacks: 18 to 29 percent of the faint signal left). "plane" is a
+# tilted plane, enough for a light-pollution slope, and left 34 to 56 percent.
+ABE_PRESETS: dict[str, dict[str, object]] = {
+    "full": {"degree": 2},
+    "plane": {"degree": 1, "rbf": False},
+}
 
 
 def all_recipes(osc_camera: str = "<your camera>", lp_filter: str = "none") -> list[Recipe]:
@@ -84,7 +98,7 @@ def all_recipes(osc_camera: str = "<your camera>", lp_filter: str = "none") -> l
     return found
 
 
-def get(name: str, osc_camera: str | None, lp_filter: str, gradient_removal: bool = True) -> Recipe:
+def get(name: str, osc_camera: str | None, lp_filter: str, gradient: Gradient = "full") -> Recipe:
     if name == "osc_broadband":
         if not osc_camera:
             raise ValueError("osc_broadband needs osc_camera (a name from spcc_curves)")
@@ -95,8 +109,12 @@ def get(name: str, osc_camera: str | None, lp_filter: str, gradient_removal: boo
         recipe = mono_stretch()
     else:
         raise ValueError(f"no such recipe: {name} (have: osc_broadband, osc_quick, mono_stretch)")
-    if not gradient_removal:
+    if gradient == "off":
         # Without abe nothing takes the sky pedestal off, and the colour steps need it gone.
         kept = [s for s in recipe.steps if s.command_id != "abe"]
         recipe.steps = [Step(command_id="pedestal"), *kept]
+    else:
+        for step in recipe.steps:
+            if step.command_id == "abe":
+                step.preset = dict(ABE_PRESETS[gradient])
     return recipe

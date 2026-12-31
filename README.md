@@ -106,8 +106,15 @@ The order was worked out on a real one-shot-colour galaxy stack:
 - After SPCC, Remove Green is unnecessary, and after a stretch it tints the sky.
 - Background Neutralization after SPCC halves the leftover sky colour offset.
 - Gradient removal (`abe`) blew up on a frame filled by a bright nebula (Seestar M42):
-  `run_recipe(..., gradient_removal=false)` swaps it for `pedestal`. Results carry
-  `warnings` when the output looks wrong (samples outside 0..1, a black or white channel).
+  `run_recipe(..., gradient="off")` (or the older `gradient_removal=false`) swaps it for
+  `pedestal`. Results carry `warnings` when the output looks wrong (samples outside 0..1,
+  a black or white channel).
+- `abe`'s default model (a degree-2 polynomial plus a local surface) follows faint
+  extended nebulosity as if it were sky and subtracts it: on three stacks (M 45, IC 2169,
+  NGC 1499) 18 to 29 percent of the faint signal was left. `gradient="plane"` fits a
+  tilted plane only (`{"degree": 1, "rbf": false}`): enough for a light-pollution slope,
+  34 to 56 percent left. Without any removal: 58 to 81 percent. Dropping only the local
+  surface did not help. `run_recipe` and `start_process` both take `gradient`.
 
 ## Cosmic Clarity
 

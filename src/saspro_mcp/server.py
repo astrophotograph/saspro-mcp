@@ -99,6 +99,23 @@ OutputPath = Annotated[
     ),
 ]
 Overwrite = Annotated[bool, Field(description="Replace the output file if it already exists.")]
+GradientChoice = Annotated[
+    recipes.Gradient | None,
+    Field(
+        description="How much gradient removal (abe) takes out. 'full': its default model, "
+        "which flattens the sky best and also takes faint extended nebulosity with it. "
+        "'plane': a tilted plane only, for a light-pollution slope; keeps about twice as "
+        "much faint nebulosity. 'off': none. Default: 'full', or 'off' when "
+        "gradient_removal is false."
+    ),
+]
+
+
+def _gradient(gradient: recipes.Gradient | None, gradient_removal: bool) -> recipes.Gradient:
+    """The newer `gradient` wins; without it the older on/off switch decides."""
+    return gradient or ("full" if gradient_removal else "off")
+
+
 BitDepth = Annotated[
     Literal["8", "16", "32u", "32f"] | None,
     Field(description="Output sample format. Default: 32f where the format holds it, else 8."),
@@ -239,12 +256,13 @@ async def run_recipe(
             "the frame and the result comes back with warnings."
         ),
     ] = True,
+    gradient: GradientChoice = None,
     overwrite: Overwrite = False,
     bit_depth: BitDepth = None,
 ) -> RunResult:
     """Run one of the tested recipes on an image."""
     try:
-        chosen = recipes.get(recipe, osc_camera, lp_filter, gradient_removal)
+        chosen = recipes.get(recipe, osc_camera, lp_filter, _gradient(gradient, gradient_removal))
     except ValueError as e:
         return RunResult(ok=False, input=input, error=str(e))
     return await _pipeline(input, output, chosen.steps, overwrite, bit_depth)
@@ -507,6 +525,7 @@ async def start_process(
             "the frame and the result comes back with warnings."
         ),
     ] = True,
+    gradient: GradientChoice = None,
     sharpen: Annotated[bool, Field(description="Cosmic Clarity sharpen, while linear.")] = True,
     stretch: Annotated[
         bool,
@@ -533,7 +552,7 @@ async def start_process(
     That order tested best. Returns the job at once; poll it with get_job, which names the
     step in hand. It stops at the first step that fails, and the output appears only if all
     succeed. With both AI steps on a CPU, expect roughly 90 s per megapixel for colour."""
-    chosen = recipes.get(recipe, osc_camera, lp_filter, gradient_removal)
+    chosen = recipes.get(recipe, osc_camera, lp_filter, _gradient(gradient, gradient_removal))
     cut = next(
         (i for i, s in enumerate(chosen.steps) if s.command_id in STRETCHES), len(chosen.steps)
     )

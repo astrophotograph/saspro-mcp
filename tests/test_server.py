@@ -170,6 +170,25 @@ async def test_recipe_without_gradient_removal_swaps_abe_for_pedestal(work: Path
     assert r.ok and ids[0] == "pedestal" and "abe" not in ids
 
 
+async def test_gradient_choice_sets_what_abe_fits(work: Path) -> None:
+    async def abe(**choice: object) -> dict[str, object] | None:
+        r = await server.run_recipe(
+            "osc_quick", str(work / "in.fits"), str(work / "o.tif"), overwrite=True, **choice
+        )  # type: ignore[arg-type]
+        assert r.ok
+        return next((s.preset for s in r.steps if s.command_id == "abe"), None)
+
+    assert await abe() == {"degree": 2}
+    assert await abe(gradient="full") == {"degree": 2}
+    assert await abe(gradient="plane") == {"degree": 1, "rbf": False}
+    assert await abe(gradient="off") is None
+    # the newer choice wins over the older switch, either way round
+    assert await abe(gradient="plane", gradient_removal=False) == {"degree": 1, "rbf": False}
+    assert await abe(gradient="off", gradient_removal=True) is None
+    # asking for one image's recipe leaves the next one's alone
+    assert await abe() == {"degree": 2}
+
+
 async def test_sanity_warnings_flag_broken_outputs(work: Path) -> None:
     good = np.full((8, 8, 3), 0.2, dtype=np.float32)
     tifffile.imwrite(work / "good.tif", good, photometric="rgb")
